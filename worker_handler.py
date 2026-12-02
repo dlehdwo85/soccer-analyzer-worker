@@ -94,6 +94,47 @@ def train_ball_job(job, inp) -> dict:
         return {"status": "failed", "error": str(e)}
 
 
+def ball_overrides(inp: dict, fetch=None) -> dict:
+    """이 작업에만 쓸 공 모델·기준값을 환경변수로 건다. 돌려주는 값은 되돌릴 원래 값({이름: 값 또는 None}).
+
+    시험용: 새 공 모델을 운영 이미지에 넣기 전에 같은 영상으로 비교 분석하기 위한 것. 지정하지 않으면 아무것도 바꾸지 않는다.
+      ball_model_key : R2 balltrain/ 아래의 .onnx (fetch(key) → 로컬 경로)
+      ball_conf_new  : 새 궤적을 시작할 최소 신뢰도 (YOLO_BALL_CONF_NEW)
+    """
+    new = {}
+    key = inp.get("ball_model_key") or ""
+    if key:
+        if not key.startswith("balltrain/") or ".." in key or not key.endswith(".onnx"):
+            raise ValueError("공 모델 위치가 올바르지 않습니다")
+        new["YOLO_BALL_MODEL"] = fetch(key)
+    if inp.get("ball_conf_new") is not None:
+        v = float(inp["ball_conf_new"])
+        if not 0.05 <= v <= 0.9:
+            raise ValueError("공 기준값이 범위를 벗어났습니다")
+        new["YOLO_BALL_CONF_NEW"] = str(v)
+    old = {k: os.environ.get(k) for k in new}
+    os.environ.update(new)
+    return old
+
+
+def restore_env(old: dict) -> None:
+    for k, v in old.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def _fetch_ball_model(key: str) -> str:
+    s3 = _r2_client()
+    if s3 is None:
+        raise ValueError("워커에 R2 설정이 없습니다")
+    fd, dest = tempfile.mkstemp(suffix=".onnx")
+    os.close(fd)
+    s3.download_file(os.environ.get("R2_BUCKET", "soccer-videos"), key, dest)
+    return dest
+
+
 def handler(job):
     inp = job.get("input") or {}
     if inp.get("mode") == "train_ball":
@@ -101,6 +142,17 @@ def handler(job):
     url = inp.get("video_url")
     if not url:
         return {"status": "failed", "error": "video_url이 없습니다"}
+    try:
+        old_env = ball_overrides(inp, _fetch_ball_model)
+    except Exception as e:  # noqa: BLE001 — 잘못된 시험 설정은 분석을 시작하지 않는다
+        return {"status": "failed", "error": str(e)}
+    try:
+        return _analyze_job(job, inp, url)
+    finally:
+        restore_env(old_env)   # 워커가 다음 작업에 재사용될 때 운영 설정으로 돌아가야 한다
+
+
+def _analyze_job(job, inp, url):
     cfg = AnalysisConfig.from_dict(inp.get("config") or {})
 
     def progress(pct: float, msg: str):
