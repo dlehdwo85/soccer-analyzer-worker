@@ -172,7 +172,49 @@ def select_ball_positions_bidir(cands_per_frame: Sequence[Sequence[BallCand]], t
         list(reversed(cands_per_frame)), rev_t, frame_w, min_conf_new=min_conf_new, memory_s=memory_s,
         feet_per_frame=list(reversed(feet_per_frame)) if feet_per_frame is not None else None)))
     merged = merge_bidir(fwd, rev, times, frame_w)
-    return drop_excursions(remove_spikes(merged, times, frame_w), times, frame_w)
+    return drop_short_hops(drop_excursions(remove_spikes(merged, times, frame_w), times, frame_w), times, frame_w)
+
+
+def drop_short_hops(pos: List[BallPos], times: Sequence[float], frame_w: float, max_len_s: float = 0.7,
+                    min_frac: float = 0.08, speed_frac: float = 0.8, gap_s: float = 0.5,
+                    passes: int = 3) -> List[BallPos]:
+    """순간이동으로 붙은 두 갈래 중 짧은 쪽(max_len_s 이하)을 지운다.
+
+    공은 하나인데 공처럼 보이는 흰 물체(물병·콘·장갑·흰 축구화)를 한두 장면 잡으면, 길게 이어지던 궤적이 그쪽으로
+    순간이동했다가 다시 넘어간다. drop_excursions는 '갔다가 같은 자리로 돌아오는' 경우만 지워서, 돌아오지 않고
+    다른 궤적으로 이어지는 경우가 남았다 (바모스전 2쿼터: 표시된 공의 순간이동 43번 → 이 규칙 뒤 14번, 직접 검출 0.7% 지움).
+    순간이동 = 0.5초 안에 화면 폭의 min_frac보다 멀리, speed_frac배/초보다 빠르게 옮겨 감."""
+    out = list(pos)
+    for _ in range(passes):
+        idx = [i for i, p in enumerate(out) if p is not None]
+        if not idx:
+            break
+        segs: List[List[int]] = [[idx[0]]]
+        hop_before: List[bool] = [False]
+        for a, b in zip(idx, idx[1:]):
+            dt = times[b] - times[a]
+            d = ((out[a][0] - out[b][0]) ** 2 + (out[a][1] - out[b][1]) ** 2) ** 0.5
+            hop = 0 < dt <= gap_s and d > min_frac * frame_w and d / dt > speed_frac * frame_w
+            if not hop and dt <= gap_s and d <= 0.6 * frame_w * dt + 0.03 * frame_w:
+                segs[-1].append(b)
+            else:
+                segs.append([b])
+                hop_before.append(hop)
+        dur = [times[sg[-1]] - times[sg[0]] for sg in segs]
+        changed = False
+        for i, sg in enumerate(segs):
+            nb = []
+            if hop_before[i]:
+                nb.append(dur[i - 1])
+            if i + 1 < len(segs) and hop_before[i + 1]:
+                nb.append(dur[i + 1])
+            if nb and dur[i] <= max_len_s and dur[i] < max(nb):
+                for k in sg:
+                    out[k] = None
+                changed = True
+        if not changed:
+            break
+    return out
 
 
 def in_play_candidates(balls: Sequence[BallCand], persons: Sequence[Tuple[Tuple[float, float, float, float], float]],
