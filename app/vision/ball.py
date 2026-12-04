@@ -172,7 +172,8 @@ def select_ball_positions_bidir(cands_per_frame: Sequence[Sequence[BallCand]], t
         list(reversed(cands_per_frame)), rev_t, frame_w, min_conf_new=min_conf_new, memory_s=memory_s,
         feet_per_frame=list(reversed(feet_per_frame)) if feet_per_frame is not None else None)))
     merged = merge_bidir(fwd, rev, times, frame_w)
-    return drop_short_hops(drop_excursions(remove_spikes(merged, times, frame_w), times, frame_w), times, frame_w)
+    out = drop_short_hops(drop_excursions(remove_spikes(merged, times, frame_w), times, frame_w), times, frame_w)
+    return drop_lone_points(out, times, frame_w)
 
 
 def drop_short_hops(pos: List[BallPos], times: Sequence[float], frame_w: float, max_len_s: float = 0.7,
@@ -214,6 +215,41 @@ def drop_short_hops(pos: List[BallPos], times: Sequence[float], frame_w: float, 
                 changed = True
         if not changed:
             break
+    return out
+
+
+def drop_lone_points(pos: List[BallPos], times: Sequence[float], frame_w: float, max_len_s: float = 0.1,
+                     outer_s: float = 3.0, far_frac: float = 0.15, gap_s: float = 0.5, passes: int = 3) -> List[BallPos]:
+    """공을 한동안 놓친 사이 한두 장면만 엉뚱한 곳(다른 선수 발밑)을 잡은 외딴 점을 지운다.
+
+    앞뒤 직접 검출(outer_s 이내)은 서로 가까운데 이 점만 화면 폭 far_frac보다 멀리 떨어져 있으면 공이 아니다.
+    공을 오래 놓친 뒤라 속도로는 걸러지지 않던 경우 (바모스전 2쿼터 0:22·6:09, 영상 확인)."""
+    out = list(pos)
+    for _ in range(passes):
+        idx = [i for i, p in enumerate(out) if p is not None]
+        if len(idx) < 3:
+            break
+        segs: List[List[int]] = [[idx[0]]]
+        for a, b in zip(idx, idx[1:]):
+            dt = times[b] - times[a]
+            d = ((out[a][0] - out[b][0]) ** 2 + (out[a][1] - out[b][1]) ** 2) ** 0.5
+            if dt <= gap_s and d <= 0.6 * frame_w * dt + 0.03 * frame_w:
+                segs[-1].append(b)
+            else:
+                segs.append([b])
+        dist = lambda i, j: ((out[i][0] - out[j][0]) ** 2 + (out[i][1] - out[j][1]) ** 2) ** 0.5
+        drop: List[int] = []
+        for n in range(1, len(segs) - 1):
+            sg, a, z = segs[n], segs[n - 1][-1], segs[n + 1][0]
+            if times[sg[-1]] - times[sg[0]] > max_len_s or times[z] - times[a] > outer_s:
+                continue
+            far = min(dist(a, sg[0]), dist(sg[-1], z))
+            if far > far_frac * frame_w and dist(a, z) < 0.5 * far:
+                drop.extend(sg)
+        if not drop:
+            break
+        for k in drop:
+            out[k] = None
     return out
 
 
