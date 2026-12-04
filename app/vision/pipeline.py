@@ -1186,8 +1186,6 @@ def postprocess(frames: Sequence[Frame], cfg: AnalysisConfig, length: float, wid
     if meta.get("auto_calibrated"):
         ecfg.out_margin_m = 2.5
         ecfg.out_restart_within_m = 7.0
-    # 골키퍼로 확인된 선수 — 박스 안에서 온 공을 골문 앞에서 잡으면 선방(유효 슈팅)으로 센다
-    ecfg.keepers = frozenset(t for t, lbl in labels.items() if lbl in (C.HOME_GK, C.AWAY_GK))
     events, spells, dirs = detect_events(frames, ecfg)
     ps = compute_player_stats(frames, events, length, width,
                               metric=calibrated or bool(meta.get("metric_positions")))

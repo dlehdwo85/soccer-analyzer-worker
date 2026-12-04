@@ -97,13 +97,6 @@ class EventConfig:
     goal_area_x_m: float = 6.5          # 골킥: 골라인에서 이 거리 안 (골에어리어 5.5m + 여유)
     goal_area_y_m: float = 12.0         # 골킥: 골문 중심에서 이 거리 안
     kickoff_m: float = 2.5              # 킥오프: 센터 스폿 반경
-    # 선방(골키퍼가 잡은 슛) 판정 — 골키퍼로 확인된 선수 번호. 비어 있으면 판정하지 않는다.
-    keepers: frozenset = field(default_factory=frozenset)
-    save_max_gap_s: float = 2.5         # 찬 뒤 골키퍼가 잡기까지 최대 시간
-    save_from_depth_m: float = 18.0     # 골라인에서 이 거리 안(페널티 박스 깊이)에서 찬 공만
-    save_keeper_depth_m: float = 8.0    # 골키퍼가 골라인에서 이 거리 안,
-    save_keeper_lateral_m: float = 9.0  #   골문 가운데에서 옆으로 이 거리 안에서 잡아야 한다
-    save_min_travel_m: float = 3.0      # 공이 이만큼은 굴러가야 한다 (발밑에서 덮친 것은 볼 탈취)
 
 
 @dataclass
@@ -421,34 +414,6 @@ def _shot_by_release(a: Spell, bi: _BallIndex, cfg: EventConfig, direction: int)
     return {"speed_ms": round(speed, 1), "y_cross": y_cross, "goal_x": goal_x, "goal_y": goal_y, "half": half}
 
 
-def _keeper_save(a: Spell, b: Optional[Spell], cfg: EventConfig, direction: int) -> Optional[Dict]:
-    """페널티 박스 안에서 공격 팀이 보낸 공을 상대 골키퍼가 자기 골문 앞에서 잡았으면 선방(유효 슈팅).
-
-    약하게 굴러간 슛은 속도 기준(9m/s)에 못 미쳐 '가로채인 패스'로만 남는다 (바모스전 2쿼터 7:09 — 골라인을 따라
-    파고든 뒤 골문 앞으로 보낸 공을 골키퍼가 잡았다). 옆(박스 폭 밖)에서 올린 공을 잡은 것은 크로스라 세지 않고,
-    골문에서 멀어지는 공도 세지 않는다. 골키퍼가 누구인지 확인된 경기에서만 판정한다."""
-    if b is None or b.team == a.team or b.tid not in cfg.keepers:
-        return None
-    if not (cfg.trust_bounds or cfg.metric_positions):
-        return None
-    gap = b.t0 - a.t1
-    if gap < 0 or gap > cfg.save_max_gap_s:
-        return None
-    s = max(a.s, 1e-6)
-    goal_x = cfg.length if direction > 0 else 0.0
-    goal_y = cfg.width / 2
-    if abs(a.x1 - goal_x) * s > cfg.save_from_depth_m or abs(a.y1 - goal_y) * s > cfg.cross_wide_m:
-        return None
-    if abs(b.x0 - goal_x) * s > cfg.save_keeper_depth_m or abs(b.y0 - goal_y) * s > cfg.save_keeper_lateral_m:
-        return None
-    travel = _dist(a.x1, a.y1, b.x0, b.y0) * s
-    if travel < cfg.save_min_travel_m or travel / max(gap, 0.1) > PASS_MAX_SPEED:
-        return None
-    if _dist(b.x0, b.y0, goal_x, goal_y) > _dist(a.x1, a.y1, goal_x, goal_y):
-        return None         # 골문에서 멀어지는 공 — 슛이 아니다
-    return {"speed_ms": round(travel / max(gap, 0.1), 1), "goal_x": goal_x, "goal_y": goal_y}
-
-
 def shot_xg(x: float, y: float, goal_x: float, goal_y: float, goal_width_m: float, s: float = 1.0) -> float:
     """간이 xG — 거리·골문 각도 로지스틱 모형.
 
@@ -585,14 +550,6 @@ def detect_events(frames: Sequence[Frame], cfg: Optional[EventConfig] = None
 
         if bogus_pass(a.t1, b.t0, travel_m, spans.get(a.tid), spans.get(b.tid), b.team == a.team):
             continue   # 위치가 튄 것이거나 한 사람의 번호가 바뀐 것 — 패스·가로채기로 세지 않는다
-        save = None if cross else _keeper_save(a, b, cfg, direction)
-        if save:
-            events.append(Event("shot", a.t1, a.team, a.tid, t_end=b.t0, target=b.tid,
-                                x=a.x1, y=a.y1, x2=b.x0, y2=b.y0, success=True,
-                                detail={"outcome": "on_target", "saved": True, "speed_ms": save["speed_ms"],
-                                        "xg": shot_xg(a.x1, a.y1, save["goal_x"], save["goal_y"],
-                                                      cfg.goal_width, a.s)}))
-            continue
         if b.team == a.team:
             if b.tid == a.tid or travel_m < cfg.pass_min_m:
                 continue
@@ -641,7 +598,6 @@ def _is_cross(a: Spell, b: Optional[Spell], cfg: EventConfig, shot: Dict) -> boo
 
 def _shot_event(a: Spell, b: Optional[Spell], bi: _BallIndex, cfg: EventConfig, shot: Dict) -> Event:
     goal_x, goal_y, half = shot["goal_x"], shot["goal_y"], shot["half"]
-    saved = False
     t_stop = b.t0 if b and b.t0 - a.t1 <= cfg.max_link_s else a.t1 + 3.0
     path = bi.path(a.t1, t_stop)
     reached = next(((t, x, y) for t, x, y in path if abs(x - goal_x) * a.s <= 1.5), None)
@@ -651,12 +607,6 @@ def _shot_event(a: Spell, b: Optional[Spell], bi: _BallIndex, cfg: EventConfig, 
         # 골라인을 넘어간 것으로 판정한 슈팅 (_shot_over_line) — 넘어간 곳이 끝점
         outcome, end = shot["outcome"], (goal_x, shot["y_cross"])
         reached = (max(shot["t"], a.t1), goal_x, shot["y_cross"])
-    elif (b is not None and b.team != a.team and b.tid in cfg.keepers and b.t0 - a.t1 <= cfg.save_max_gap_s
-          and (shot["y_cross"] is None or abs(shot["y_cross"] - goal_y) <= half + 2.0)):
-        # 골문 쪽으로 찬 공을 상대 골키퍼가 잡았다 — 선방(유효 슈팅). 골키퍼가 앞으로 나와 잡으면 골라인에서 6m보다
-        # 멀어 '블록'으로 잘못 남았다 (바모스전 2쿼터 11:49 — 박스 끝에서 찬 공을 나온 골키퍼가 잡음).
-        saved, outcome, end = True, "on_target", (b.x0, b.y0)
-        reached = (b.t0, b.x0, b.y0)
     elif reached is not None and not blocked:
         outcome = "on_target" if abs(reached[2] - goal_y) <= half + 0.5 else "off_target"
         end = (reached[1], reached[2])
@@ -670,7 +620,7 @@ def _shot_event(a: Spell, b: Optional[Spell], bi: _BallIndex, cfg: EventConfig, 
     return Event("shot", a.t1, a.team, a.tid, t_end=reached[0] if reached else t_stop,
                  target=b.tid if b and b.team != a.team else None,
                  x=a.x1, y=a.y1, x2=end[0], y2=end[1], success=outcome == "on_target",
-                 detail={"outcome": outcome, "speed_ms": shot["speed_ms"], **({"saved": True} if saved else {}),
+                 detail={"outcome": outcome, "speed_ms": shot["speed_ms"],
                          "xg": shot_xg(a.x1, a.y1, goal_x, goal_y, cfg.goal_width, a.s)})
 
 
