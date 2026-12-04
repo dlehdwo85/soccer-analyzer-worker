@@ -36,7 +36,8 @@ from .camera import CameraMotion, stationary
 from .events import EventConfig, Frame, PlayerObs, detect_events, find_kickoff, fit_to_extents
 from .pitch import GOAL_WIDTH, POSSESSION_RADIUS_H, POSSESSION_RADIUS_M, PitchMapper
 from .pitchreg import PitchKeypointModel, PitchRegistrar
-from .situations import centre_kickoffs, find_goalkeepers, foul_player, home_goal_side, restart_type
+from .situations import (centre_kickoffs, find_goalkeepers, foul_player, home_goal_side, keeper_zone_side,
+                         restart_type)
 from .scoreboard import ScoreboardReader
 from .audio import detect_whistles, load_audio
 from .pitchlines import TouchlineFilter, halfway_line
@@ -533,7 +534,9 @@ def analyze_video(source: str, cfg: AnalysisConfig, detector: Optional[Detector]
                 ti.apps.append(det.payload[4])
             ob = det.payload[3]
             area = (ob[2] - ob[0]) * (ob[3] - ob[1])
-            if frame_rgb is not None and area > ti.best_area and det.payload[0] in C.TEAM_OF_LABEL:
+            # 심판 색 조각도 사진을 남긴다 — 골문 앞에 머물러 골키퍼로 되살아날 수 있다
+            if frame_rgb is not None and area > ti.best_area and (
+                    det.payload[0] in C.TEAM_OF_LABEL or det.payload[0] == C.REFEREE):
                 thumb = _encode_thumb(frame_rgb, ob)
                 if thumb:
                     ti.best_area, ti.thumb = area, thumb
@@ -661,8 +664,15 @@ def analyze_video(source: str, cfg: AnalysisConfig, detector: Optional[Detector]
     labels: Dict[str, str] = {}
     geo: Dict[str, List[Tuple[int, float, float, float, float]]] = {}
     removed_static = 0
+    ref_like: List[Tuple[int, List[Tuple]]] = []
     for tid, pts in tracker.history.items():
         lbl, _ = C.vote_track_labels(info[tid].votes)
+        if lbl == C.REFEREE and registered:
+            # 심판 색 옷이라도 골문 앞에 머문 사람은 골키퍼일 수 있다 — 위치를 구해 두고 아래에서 가린다
+            g = _registered_geometry(reg, pts, length, width, smooth_n)
+            if g is not None:
+                ref_like.append((tid, g))
+            continue
         if lbl not in C.TEAM_OF_LABEL:
             continue
         if cam is not None and lbl in (C.HOME, C.AWAY) and stationary(
@@ -685,6 +695,31 @@ def analyze_video(source: str, cfg: AnalysisConfig, detector: Optional[Detector]
         geo[key] = g
         lab = np.median(np.array(info[tid].labs), axis=0) if info[tid].labs else None
         tracklets.append(Tracklet(key, C.TEAM_OF_LABEL[lbl], [(times[q[0]], q[1], q[2]) for q in g], lab))
+
+    # 심판 색으로 분류됐지만 골문 앞에 머문 조각 → 그 골문을 지키는 팀의 골키퍼로 되살린다.
+    # 홈이 지키는 골문 쪽을 모르면(공격 방향 미지정이고 위치 근거도 약하면) 팀을 정할 수 없어 되살리지 않는다.
+    ref_keepers = 0
+    if ref_like:
+        try:
+            ht0 = (cfg.halftime_s - cfg.start_seconds) if cfg.halftime_s is not None else None
+            if cfg.home_attacks in ("right", "left"):
+                hs = "left" if cfg.home_attacks == "right" else "right"
+            else:
+                hs = home_goal_side({t.tid: (t.team, t.points) for t in tracklets}, length, halftime_s=ht0)
+            for tid, g in ref_like:
+                pts3 = [(times[q[0]], q[1], q[2]) for q in g]
+                zone = keeper_zone_side(pts3, length, width, halftime_s=ht0) if hs else None
+                if zone is None:
+                    continue
+                team = "home" if zone == hs else "away"
+                key = f"T{tid}"
+                labels[key] = C.HOME_GK if team == "home" else C.AWAY_GK
+                geo[key] = g
+                lab = np.median(np.array(info[tid].labs), axis=0) if info[tid].labs else None
+                tracklets.append(Tracklet(key, team, pts3, lab))
+                ref_keepers += 1
+        except Exception:
+            logger.exception("심판 색 골키퍼 가리기 실패")
 
     mapping = stitch_tracklets(tracklets)
     # 골키퍼: 유니폼 색이 필드 선수와 같아도, 화면에 잡힌 동안 내내 자기 골문 앞 박스에 있던 선수다
@@ -830,6 +865,7 @@ def analyze_video(source: str, cfg: AnalysisConfig, detector: Optional[Detector]
         "metric_positions": mapper.calibrated or registered,
         "registration": reg_info,
         "goalkeepers": gk_info,
+        "referee_colored_keepers": ref_keepers,                  # 심판 색 옷인데 골문 앞에 머물러 골키퍼로 되살린 조각 수
         "ball_detected_pct": round(ball_rough * 100, 1),         # 위치를 정한 장면 (긴 공백의 대략 위치까지 포함)
         "ball_events_pct": round(ball_seen * 100, 1),            # 이벤트 판정에 쓴 장면 (직접 + 짧은 공백 이음)
         "ball_direct_pct": round(sum(1 for b in ball_sel if b is not None) / len(times) * 100, 1),  # 모델이 직접 잡은 장면
@@ -1150,6 +1186,8 @@ def postprocess(frames: Sequence[Frame], cfg: AnalysisConfig, length: float, wid
     if meta.get("auto_calibrated"):
         ecfg.out_margin_m = 2.5
         ecfg.out_restart_within_m = 7.0
+    # 골키퍼로 확인된 선수 — 박스 안에서 온 공을 골문 앞에서 잡으면 선방(유효 슈팅)으로 센다
+    ecfg.keepers = frozenset(t for t, lbl in labels.items() if lbl in (C.HOME_GK, C.AWAY_GK))
     events, spells, dirs = detect_events(frames, ecfg)
     ps = compute_player_stats(frames, events, length, width,
                               metric=calibrated or bool(meta.get("metric_positions")))

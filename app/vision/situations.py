@@ -47,6 +47,30 @@ def home_goal_side(chains: Dict[str, Tuple[str, List[Tuple[float, float, float]]
     return "left" if hm < am else "right"
 
 
+def keeper_zone_side(pts: Sequence[Tuple[float, float, float]], length: float, width: float,
+                     halftime_s: Optional[float] = None, min_frac: float = 0.8, min_s: float = 8.0,
+                     max_depth_m: float = 9.0, max_lateral_m: float = 11.0) -> Optional[str]:
+    """화면에 잡힌 동안 거의 내내(min_frac) 한쪽 골문 바로 앞(골라인에서 max_depth_m, 골문 가운데에서 옆으로
+    max_lateral_m 안)에 있던 조각이면 그 골문 쪽('left'/'right', 전반 기준), 아니면 None. pts: [(t, x, y)].
+
+    심판과 옷 색이 겹치는 골키퍼를 가려내는 데 쓴다 (2쿼터: 형광 노랑 골키퍼가 연두 조끼 심판으로 분류돼 추적에서
+    통째로 빠졌다). 심판은 경기를 따라 움직이므로 골문 앞에 이만큼 오래 머물지 않는다."""
+    if len(pts) < 3 or pts[-1][0] - pts[0][0] < min_s:
+        return None
+    n = {"left": 0, "right": 0}
+    for t, x, y in pts:
+        if abs(y - width / 2) > max_lateral_m:
+            continue
+        side = "left" if x <= max_depth_m else "right" if x >= length - max_depth_m else None
+        if side is None:
+            continue
+        if halftime_s is not None and t >= halftime_s:
+            side = "left" if side == "right" else "right"
+        n[side] += 1
+    side = max(n, key=n.get)
+    return side if n[side] / len(pts) >= min_frac else None
+
+
 def find_goalkeepers(chains: Dict[str, Tuple[str, List[Tuple[float, float, float]]]], length: float, width: float,
                      halftime_s: Optional[float] = None, min_frac: float = 0.8, min_s: float = 6.0,
                      max_depth_m: float = 9.0, max_lateral_m: float = 11.0, home_side: Optional[str] = None
