@@ -641,6 +641,7 @@ def _is_cross(a: Spell, b: Optional[Spell], cfg: EventConfig, shot: Dict) -> boo
 
 def _shot_event(a: Spell, b: Optional[Spell], bi: _BallIndex, cfg: EventConfig, shot: Dict) -> Event:
     goal_x, goal_y, half = shot["goal_x"], shot["goal_y"], shot["half"]
+    saved = False
     t_stop = b.t0 if b and b.t0 - a.t1 <= cfg.max_link_s else a.t1 + 3.0
     path = bi.path(a.t1, t_stop)
     reached = next(((t, x, y) for t, x, y in path if abs(x - goal_x) * a.s <= 1.5), None)
@@ -650,6 +651,12 @@ def _shot_event(a: Spell, b: Optional[Spell], bi: _BallIndex, cfg: EventConfig, 
         # 골라인을 넘어간 것으로 판정한 슈팅 (_shot_over_line) — 넘어간 곳이 끝점
         outcome, end = shot["outcome"], (goal_x, shot["y_cross"])
         reached = (max(shot["t"], a.t1), goal_x, shot["y_cross"])
+    elif (b is not None and b.team != a.team and b.tid in cfg.keepers and b.t0 - a.t1 <= cfg.save_max_gap_s
+          and (shot["y_cross"] is None or abs(shot["y_cross"] - goal_y) <= half + 2.0)):
+        # 골문 쪽으로 찬 공을 상대 골키퍼가 잡았다 — 선방(유효 슈팅). 골키퍼가 앞으로 나와 잡으면 골라인에서 6m보다
+        # 멀어 '블록'으로 잘못 남았다 (바모스전 2쿼터 11:49 — 박스 끝에서 찬 공을 나온 골키퍼가 잡음).
+        saved, outcome, end = True, "on_target", (b.x0, b.y0)
+        reached = (b.t0, b.x0, b.y0)
     elif reached is not None and not blocked:
         outcome = "on_target" if abs(reached[2] - goal_y) <= half + 0.5 else "off_target"
         end = (reached[1], reached[2])
@@ -663,7 +670,7 @@ def _shot_event(a: Spell, b: Optional[Spell], bi: _BallIndex, cfg: EventConfig, 
     return Event("shot", a.t1, a.team, a.tid, t_end=reached[0] if reached else t_stop,
                  target=b.tid if b and b.team != a.team else None,
                  x=a.x1, y=a.y1, x2=end[0], y2=end[1], success=outcome == "on_target",
-                 detail={"outcome": outcome, "speed_ms": shot["speed_ms"],
+                 detail={"outcome": outcome, "speed_ms": shot["speed_ms"], **({"saved": True} if saved else {}),
                          "xg": shot_xg(a.x1, a.y1, goal_x, goal_y, cfg.goal_width, a.s)})
 
 
