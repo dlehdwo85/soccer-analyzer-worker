@@ -481,6 +481,7 @@ def analyze_video(source: str, cfg: AnalysisConfig, detector: Optional[Detector]
     info: Dict[int, _TrackInfo] = defaultdict(_TrackInfo)
     times: List[float] = []
     ball_cands: List[List[Tuple[float, float, float]]] = []
+    ball_feet: List[List[Tuple[float, float]]] = []     # 장면별 선수 발 위치 (공 후보와 같은 안정화 좌표)
     warnings: List[str] = []
     rng = np.random.default_rng(0)
 
@@ -594,6 +595,8 @@ def analyze_video(source: str, cfg: AnalysisConfig, detector: Optional[Detector]
                 except Exception:
                     logger.exception("하프라인 인식 실패")
             balls = [(*cam.point(bx, by), bc) for bx, by, bc in balls]
+        feet = [((b[0] + b[2]) / 2, b[3]) for b, _ in persons]
+        ball_feet.append([cam.point(fx, fy) for fx, fy in feet] if cam is not None else feet)
         dets = []
         for box, conf in persons:
             if mapper.calibrated:
@@ -800,9 +803,11 @@ def analyze_video(source: str, cfg: AnalysisConfig, detector: Optional[Detector]
     # 공 전용 모델은 앞뒤 양방향으로 추적한다 — 다시 잡힌 공에서 거슬러 올라가며 궤적 근처의 약한 후보를 받는다
     # (2쿼터 50초 실험: 후보 0.07↑ + 발 자리 약한 후보 제거 + 양방향 → 직접 검출 +2.3%p, 새 점 19개 중 맞음 15개)
     select = select_ball_positions_bidir if dedicated_ball else select_ball_positions
+    # 선수 발 위치를 주면 다른 공(벤치 옆·경기장 밖·다른 선수 발밑)으로 건너뛰지 않게 고른다 (ball.select_ball_positions)
     ball_sel = select(
         ball_cands, times, frame_w, min_conf_new=getattr(detector, "ball_min_conf_new", 0.3),
-        memory_s=1.5 if dedicated_ball else 1.0)
+        memory_s=1.5 if dedicated_ball else 1.0,
+        feet_per_frame=ball_feet if dedicated_ball and len(ball_feet) == len(times) else None)
     # 카메라가 공을 따라 돌아가는 사이 놓친 공은 화면 이동을 따라 잇는다 (화면 중심의 안정화 좌표)
     cam_centers = [tuple((T @ np.array([frame_w / 2, frame_h / 2, 1.0]))[:2]) for T in cam_T] if cam_T else None
     ball_px = interpolate_gaps(ball_sel, times,
@@ -928,6 +933,12 @@ def analyze_video(source: str, cfg: AnalysisConfig, detector: Optional[Detector]
             ball_est=ball_est)
     except Exception:  # 검수용 부가 데이터 — 실패해도 분석 결과는 살린다
         logger.exception("영상 검수 오버레이 생성 실패")
+    if os.environ.get("BALL_DEBUG_DUMP"):
+        # 공 고르기 규칙을 GPU 없이 다시 시험하기 위한 원자료 (워커가 결과와 따로 저장하고 결과에서는 뺀다)
+        result["_ball_debug"] = {"times": [round(t, 4) for t in times], "frame_w": frame_w, "frame_h": frame_h,
+                                 "cands": [[[round(x, 1), round(y, 1), round(c, 3)] for x, y, c in cs] for cs in ball_cands],
+                                 "feet": [[[round(x, 1), round(y, 1)] for x, y in fs] for fs in ball_feet],
+                                 "cam_T": [np.round(T, 6).tolist() for T in cam_T]}
     return result
 
 

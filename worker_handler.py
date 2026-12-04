@@ -100,6 +100,7 @@ def ball_overrides(inp: dict, fetch=None) -> dict:
     시험용: 새 공 모델을 운영 이미지에 넣기 전에 같은 영상으로 비교 분석하기 위한 것. 지정하지 않으면 아무것도 바꾸지 않는다.
       ball_model_key : R2 balltrain/ 아래의 .onnx (fetch(key) → 로컬 경로)
       ball_conf_new  : 새 궤적을 시작할 최소 신뢰도 (YOLO_BALL_CONF_NEW)
+      dump_ball_debug: true면 공 후보·선수 발 위치를 result_key 옆(.ball_debug.json.gz)에 따로 저장
     """
     new = {}
     key = inp.get("ball_model_key") or ""
@@ -107,6 +108,8 @@ def ball_overrides(inp: dict, fetch=None) -> dict:
         if not key.startswith("balltrain/") or ".." in key or not key.endswith(".onnx"):
             raise ValueError("공 모델 위치가 올바르지 않습니다")
         new["YOLO_BALL_MODEL"] = fetch(key)
+    if inp.get("dump_ball_debug"):
+        new["BALL_DEBUG_DUMP"] = "1"     # 공 후보·선수 발 위치를 결과와 따로 저장 (GPU 없이 공 고르기 규칙 시험용)
     if inp.get("ball_conf_new") is not None:
         v = float(inp["ball_conf_new"])
         if not 0.05 <= v <= 0.9:
@@ -167,6 +170,7 @@ def _analyze_job(job, inp, url):
         progress(1, "영상 내려받는 중")
         _download(url, path)
         result = analyze_video(path, cfg, progress=progress)
+        debug = result.pop("_ball_debug", None)
         logger.info("분석 완료: 선수 %d명, 이벤트 %d개", len(result["players"]), len(result["events"]))
         key = inp.get("result_key")
         s3 = _r2_client()
@@ -175,6 +179,11 @@ def _analyze_job(job, inp, url):
             body = gzip.compress(json.dumps(result, ensure_ascii=False, default=json_default).encode(), 6)
             s3.put_object(Bucket=os.environ.get("R2_BUCKET", "soccer-videos"), Key=key, Body=body,
                           ContentType="application/json", ContentEncoding="gzip")
+            if debug is not None:
+                s3.put_object(Bucket=os.environ.get("R2_BUCKET", "soccer-videos"),
+                              Key=key.replace(".json.gz", "") + ".ball_debug.json.gz",
+                              Body=gzip.compress(json.dumps(debug).encode(), 6),
+                              ContentType="application/json", ContentEncoding="gzip")
             return {"status": "done", "result_key": key, "summary": _summary(result)}
         return {"status": "done", "result_gz": pack_result(result), "summary": _summary(result)}
     except Exception as e:

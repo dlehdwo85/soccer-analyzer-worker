@@ -17,17 +17,48 @@ BallCand = Tuple[float, float, float]   # cx, cy (px), conf
 BallPos = Optional[Tuple[float, float]]
 
 
+Feet = Sequence[Tuple[float, float]]     # 그 장면 선수들의 발 위치 (후보와 같은 좌표)
+
+
+def _near_feet(x: float, y: float, feet: Optional[Feet], r: float) -> bool:
+    return bool(feet) and any((x - fx) ** 2 + (y - fy) ** 2 <= r * r for fx, fy in feet)
+
+
 def select_ball_positions(cands_per_frame: Sequence[Sequence[BallCand]], times: Sequence[float],
                           frame_w: float, min_conf_new: float = 0.3,
                           max_speed_frac: float = 0.45, base_gate_frac: float = 0.03,
-                          memory_s: float = 1.0) -> List[BallPos]:
-    """프레임별 후보 → 프레임별 공 위치(px) 또는 None."""
+                          memory_s: float = 1.0, feet_per_frame: Optional[Sequence[Feet]] = None,
+                          reacquire_s: float = 4.0, near_frac: float = 0.08,
+                          still_s: float = 2.0, still_frac: float = 0.015, far_frac: float = 0.25,
+                          long_gap_s: float = 0.5) -> List[BallPos]:
+    """프레임별 후보 → 프레임별 공 위치(px) 또는 None.
+
+    feet_per_frame(선수 발 위치)을 주면 경기장 주변의 다른 공으로 건너뛰지 않게 한다 (바모스전 2쿼터 실측:
+    표시된 공이 순간이동한 41곳 중 확대해 본 6곳 대부분이 벤치 옆·경기장 밖·다른 선수 발밑의 여분 공이었다).
+    - 공을 새로 찾을 때: 선수 곁의 후보가 있으면 그중에서, 놓친 지 reacquire_s 안이면 마지막 위치에 가까운 것을 고른다.
+    - 공을 놓친 지 long_gap_s가 넘으면 추적 범위가 크게 넓어지는데, 그때 먼 곳의 후보는 선수 곁에 있을 때만 받는다.
+    - 다시 찾을 때 마지막 위치에서 화면 폭의 far_frac보다 멀고 선수 곁도 아닌 후보는 받지 않는다.
+    - 따라가던 공이 still_s 넘게 제자리에 있고 그동안 곁에 선수가 없는데, 선수 곁에 강한 후보가 있으면 그쪽으로 옮긴다
+      (터치라인 밖에 놓인 여분 공에 붙잡혀 경기 공을 못 따라가던 경우)."""
     out: List[BallPos] = []
     last: Optional[Tuple[float, float, float]] = None  # (t, x, y)
     vel = (0.0, 0.0)
-    for cands, t in zip(cands_per_frame, times):
+    near_r = near_frac * frame_w
+    anchor: Optional[Tuple[float, float, float]] = None   # 제자리 판정 기준 (t, x, y)
+    last_near_t = -1e9                                   # 따라가던 공 곁에 선수가 마지막으로 있던 시각
+    long_gate = max_speed_frac * frame_w * long_gap_s + base_gate_frac * frame_w
+    for f, (cands, t) in enumerate(zip(cands_per_frame, times)):
+        feet = feet_per_frame[f] if feet_per_frame is not None else None
         chosen = None
+        abandoned = None
         tracking = last is not None and t - last[0] <= memory_s
+        if (tracking and feet_per_frame is not None and anchor is not None
+                and t - anchor[0] >= still_s and t - last_near_t >= still_s):
+            # 혼자 멈춰 있는 공 — 선수 곁에 강한 후보가 있으면 놓아 주고 다시 찾는다
+            if any(c[2] >= min_conf_new and _near_feet(c[0], c[1], feet, near_r) for c in cands):
+                tracking = False
+                anchor = None
+                abandoned = (last[1], last[2])
         if tracking:
             dt = t - last[0]
             px, py = last[1] + vel[0] * dt, last[2] + vel[1] * dt
@@ -35,15 +66,37 @@ def select_ball_positions(cands_per_frame: Sequence[Sequence[BallCand]], times: 
             best = None
             for cx, cy, conf in cands:
                 d = ((cx - px) ** 2 + (cy - py) ** 2) ** 0.5
-                if d <= gate and (best is None or d - 50 * conf < best[0]):
+                if d > gate or (feet_per_frame is not None and dt > long_gap_s and d > long_gate
+                                and not _near_feet(cx, cy, feet, near_r)):
+                    continue
+                if best is None or d - 50 * conf < best[0]:
                     best = (d - 50 * conf, cx, cy)
             if best:
                 chosen = (best[1], best[2])
         # 최근 궤적이 살아 있으면 멀리 떨어진 후보로 갈아타지 않는다(가림 중 오검출 방지).
         if chosen is None and not tracking:
             strong = [c for c in cands if c[2] >= min_conf_new]
+            recent = feet_per_frame is not None and last is not None and t - last[0] <= reacquire_s
+            if abandoned is not None:
+                # 놓아 준 공은 다시 고르지 않고, 거리 기준도 그 공에서 재지 않는다
+                strong = [c for c in strong if ((c[0] - abandoned[0]) ** 2 + (c[1] - abandoned[1]) ** 2) ** 0.5
+                          > base_gate_frac * frame_w]
+                recent = False
+            elif recent:
+                strong = [c for c in strong if _near_feet(c[0], c[1], feet, near_r)
+                          or ((c[0] - last[1]) ** 2 + (c[1] - last[2]) ** 2) ** 0.5 <= far_frac * frame_w]
+            if strong and feet_per_frame is not None:
+                # 선수 곁의 후보가 있으면 그중에서만 고른다 — 벤치 옆에 놓인 여분 공은 경기 공보다 또렷하게 잡히기 쉽다
+                near = [c for c in strong if _near_feet(c[0], c[1], feet, near_r)]
+                strong = near or strong
             if strong:
-                cx, cy, _ = max(strong, key=lambda c: c[2])
+
+                def score(c: BallCand) -> float:
+                    sc = c[2]
+                    if recent:
+                        sc -= 0.4 * ((c[0] - last[1]) ** 2 + (c[1] - last[2]) ** 2) ** 0.5 / frame_w
+                    return sc
+                cx, cy, _ = max(strong, key=score)
                 chosen = (cx, cy)
         if chosen is not None:
             if last is not None and t - last[0] <= memory_s and t > last[0]:
@@ -52,23 +105,73 @@ def select_ball_positions(cands_per_frame: Sequence[Sequence[BallCand]], times: 
                 vel = (0.5 * vel[0] + 0.5 * nv[0], 0.5 * vel[1] + 0.5 * nv[1])
             else:
                 vel = (0.0, 0.0)
+            if anchor is None or ((chosen[0] - anchor[1]) ** 2 + (chosen[1] - anchor[2]) ** 2) ** 0.5 > still_frac * frame_w:
+                anchor = (t, chosen[0], chosen[1])
+            if feet_per_frame is None or _near_feet(chosen[0], chosen[1], feet, near_r):
+                last_near_t = t
             last = (t, chosen[0], chosen[1])
         out.append(chosen)
     return drop_excursions(remove_spikes(out, times, frame_w), times, frame_w)
 
 
+def merge_bidir(fwd: Sequence[BallPos], rev: Sequence[BallPos], times: Sequence[float], frame_w: float,
+                speed_frac: float = 0.6, base_frac: float = 0.03) -> List[BallPos]:
+    """앞으로 고른 궤적의 빈 곳만 뒤로 고른 점으로 채운다. 채운 점은 빈 곳 양 끝의 앞쪽 점에서 끊김 없이 이어져야 한다.
+
+    예전에는 빈 장면마다 뒤쪽 점을 그냥 넣어서, 두 방향이 서로 다른 공을 따라간 구간에서는 공 표시가 한 장면씩
+    두 공 사이를 번갈아 튀었다. 빈 곳 왼쪽 끝에서 이어지는 데까지, 오른쪽 끝에서 거슬러 이어지는 데까지만 받는다."""
+    out = list(fwd)
+    vmax, base = speed_frac * frame_w, base_frac * frame_w
+
+    def ok(p, tp, q, tq) -> bool:
+        return ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5 <= vmax * abs(tq - tp) + base
+
+    n, i = len(out), 0
+    while i < n:
+        if fwd[i] is not None:
+            i += 1
+            continue
+        j = i
+        while j < n and fwd[j] is None:
+            j += 1
+        if i == 0 and j == n:
+            out[i:j] = rev[i:j]
+            break
+        if i > 0:
+            pk = i - 1
+            for k in range(i, j):
+                if rev[k] is None:
+                    continue
+                if not ok(out[pk], times[pk], rev[k], times[k]):
+                    break
+                out[k], pk = rev[k], k
+        if j < n:
+            pk = j
+            for k in range(j - 1, i - 1, -1):
+                if rev[k] is None:
+                    continue
+                if not ok(fwd[pk] if pk == j else rev[pk], times[pk], rev[k], times[k]):
+                    break
+                out[k], pk = rev[k], k
+        i = j
+    return out
+
+
 def select_ball_positions_bidir(cands_per_frame: Sequence[Sequence[BallCand]], times: Sequence[float],
-                                frame_w: float, min_conf_new: float = 0.3, memory_s: float = 1.0) -> List[BallPos]:
+                                frame_w: float, min_conf_new: float = 0.3, memory_s: float = 1.0,
+                                feet_per_frame: Optional[Sequence[Feet]] = None) -> List[BallPos]:
     """앞으로 한 번, 뒤로 한 번 추적해서 합친다.
 
     앞으로만 추적하면 공을 놓친 뒤 강한 후보(min_conf_new)가 나올 때까지 약한 후보를 못 쓴다. 뒤로 추적하면
     다시 잡힌 공에서 거꾸로 거슬러 올라가며 그 사이의 약한 후보를 궤적 근처에서만 받는다.
-    두 방향이 같은 장면에 다른 점을 고르면 앞쪽 결과를 둔다. 합친 뒤 튀는 점·묶음은 다시 지운다."""
-    fwd = select_ball_positions(cands_per_frame, times, frame_w, min_conf_new=min_conf_new, memory_s=memory_s)
+    앞쪽 결과의 빈 곳만, 앞쪽 점과 이어지는 뒤쪽 점으로 채운다(merge_bidir). 합친 뒤 튀는 점·묶음은 다시 지운다."""
+    fwd = select_ball_positions(cands_per_frame, times, frame_w, min_conf_new=min_conf_new, memory_s=memory_s,
+                                feet_per_frame=feet_per_frame)
     rev_t = [-t for t in reversed(times)]
-    rev = list(reversed(select_ball_positions(list(reversed(cands_per_frame)), rev_t, frame_w,
-                                              min_conf_new=min_conf_new, memory_s=memory_s)))
-    merged = [a if a is not None else b for a, b in zip(fwd, rev)]
+    rev = list(reversed(select_ball_positions(
+        list(reversed(cands_per_frame)), rev_t, frame_w, min_conf_new=min_conf_new, memory_s=memory_s,
+        feet_per_frame=list(reversed(feet_per_frame)) if feet_per_frame is not None else None)))
+    merged = merge_bidir(fwd, rev, times, frame_w)
     return drop_excursions(remove_spikes(merged, times, frame_w), times, frame_w)
 
 
