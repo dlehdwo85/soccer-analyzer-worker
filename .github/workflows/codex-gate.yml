@@ -1,0 +1,114 @@
+# codex-gate — 클라우드 코드 배포 전 GPT(Codex) 검수 판정 (대표 12/15 승인 · 12/16 모든 저장소 적용)
+# 원본: 이 PC C:/dev/codex/pr-gate/codex-gate.yml — 설치 프로그램이 저장소마다 넣고 3시간마다 원본과 같게 되돌린다. 여기서 고치지 말 것.
+# 판정 결과는 PR 최신 커밋의 상태(status) 'codex-gate' 로 남는다. 배포 브랜치 보호의 필수 검사가 이 이름(GitHub Actions 발급분만)을 본다.
+#  통과: ① PR 이 문서(.md)만 바꿈(이름 바꾸기 전후 모두)  ② Codex 봇이 최신 커밋 검수 완료 + 해결 안 된 P0·P1 지적 없음
+#        ③ 이 PC GPT 대신 검수 PASS 표시(PC 만 가진 개인키의 Ed25519 서명을 아래 공개키로 확인 — 비밀값 필요 없음)
+#  대기: 최신 커밋 검수가 아직 없음(PC 가 15분 뒤 다시 부르고, 30분 뒤 대신 검수)
+#  실패: 해결 안 된 P0·P1, PC 대신 검수 BLOCK, 판정 장치·규칙 파일을 바꾸는 PR(대표 확인 필요)
+# 판정 장치는 PR 쪽이 아니라 기본 브랜치에 있는 이 파일로만 돈다(workflow_run·issue_comment) — PR 이 판정 장치를 고쳐 통과시키지 못하게.
+# PR 이 열리거나 새 커밋이 오면 codex-gate-kick(권한 없음)이 끝나면서 이 파일을 깨운다(공개 저장소는 pull_request_target 이 기본으로 막혀 있음, 12/16 확인).
+# PR 코드는 내려받거나 실행하지 않는다(API 로 목록·댓글만 읽음).
+name: codex-gate
+on:
+  workflow_run:
+    workflows: [codex-gate-kick]
+    types: [completed]
+  issue_comment:
+    types: [created, edited]
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  statuses: write
+concurrency:
+  group: codex-gate-${{ github.event.issue.number || github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+jobs:
+  judge:
+    if: ${{ github.event_name != 'issue_comment' || github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          GATE_PUBKEY: MCowBQYDK2VwAyEAlccKEAJxbxan7YSZmedVXO7xBRGQNbOMJPryLPDXLAM=
+        with:
+          script: |
+            const crypto = require('crypto');
+            const BOT = 'chatgpt-codex-connector[bot]';
+            const { owner, repo } = context.repo;
+            let number = context.payload.issue?.number;
+            if (!number && context.payload.workflow_run) {
+              // 신호를 보낸 PR 찾기: 이 저장소 안 PR 만(포크 PR 은 판정하지 않음)
+              const wr = context.payload.workflow_run;
+              if (wr.head_repository?.full_name !== `${owner}/${repo}`) { core.info('다른 저장소(포크)에서 온 PR — 판정 안 함'); return; }
+              number = wr.pull_requests?.[0]?.number;
+              if (!number) {
+                const { data: list } = await github.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: wr.head_sha });
+                number = list.find((p) => p.state === 'open' && p.head.sha === wr.head_sha)?.number;
+              }
+              if (!number) { core.info('열린 PR 을 찾지 못함 — 판정 안 함'); return; }
+            }
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (pr.state !== 'open') { core.info('닫힌 PR — 판정 안 함'); return; }
+            const sha = pr.head.sha;
+            const setStatus = async (state, description) => {
+              description = description.slice(0, 139);
+              core.info(`${state}: ${description}`);
+              await github.rest.repos.createCommitStatus({ owner, repo, sha, state, context: 'codex-gate', description,
+                target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}` });
+            };
+            const marker = (body, name) => {
+              const m = String(body || '').match(new RegExp(`<!--\\s*${name}\\s+(\\{[\\s\\S]*?\\})\\s*-->`));
+              if (!m) return null; try { return JSON.parse(m[1]); } catch { return null; }
+            };
+
+            const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: number, per_page: 100 });
+            const names = files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean));
+            // 판정 장치·규칙 파일을 바꾸는 PR 은 자동 통과시키지 않는다
+            if (names.some((f) => ['.github/workflows/codex-gate.yml', '.github/workflows/codex-gate-kick.yml', '.claude/rules/codex-pr-gate.md'].includes(f))) {
+              return setStatus('failure', '판정 장치·규칙 파일을 바꾸는 PR — 대표 확인 필요(원본은 대표 PC)');
+            }
+            // ① 문서만 바뀐 PR(.md, 이름 바꾸기 전후 모두). 목록이 잘렸을 수 있으면(3000개 상한) 문서로 보지 않는다.
+            const isDoc = (f) => /\.md$/i.test(f);
+            if (files.length && files.length === pr.changed_files && files.length < 3000 && names.every(isDoc)) {
+              return setStatus('success', '문서만 바뀜 — 검수 생략');
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
+            // ② Codex 봇 검수 상태(요약 댓글을 봇이 고쳐 쓴다) — 봇 계정·Bot 종류 둘 다 확인
+            const done = comments.filter((c) => c.user?.login === BOT && c.user?.type === 'Bot')
+              .map((c) => marker(c.body, 'codex-review-state:v1')).filter(Boolean)
+              .some((s) => s.code_review?.commit_sha === sha && s.code_review?.status === 'completed');
+            // ③ PC 대신 검수: 저장소 주인 계정 댓글 + PC 개인키 서명(Ed25519)이 이 공개키로 확인될 때만
+            const okSig = (m) => typeof m.sig === 'string' && crypto.verify(null, Buffer.from(`${owner}/${repo}#${number}@${sha}:${m.verdict}`),
+              crypto.createPublicKey({ key: Buffer.from(process.env.GATE_PUBKEY || '', 'base64'), format: 'der', type: 'spki' }), Buffer.from(m.sig, 'base64'));
+            const local = comments.filter((c) => c.user?.login?.toLowerCase() === owner.toLowerCase())
+              .map((c) => marker(c.body, 'local-gpt-review:v1'))
+              .filter((m) => m && m.commit_sha === sha && ['PASS', 'BLOCK', 'NEEDS_HUMAN'].includes(m.verdict))
+              .filter((m) => { try { return okSig(m); } catch { return false; } }).pop();
+
+            // 해결 안 된 봇 P0·P1 지적(코드가 바뀌어 낡은 줄은 제외 — 최신 커밋을 봇이 다시 보면 남은 문제는 새로 달린다)
+            const q = `query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100,after:$c){
+              pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated path comments(first:1){nodes{author{login} body}}}}}}}`;
+            const open = []; let cursor = null;
+            do {
+              const d = await github.graphql(q, { o: owner, r: repo, n: number, c: cursor });
+              const t = d.repository.pullRequest.reviewThreads;
+              for (const th of t.nodes) {
+                const c = th.comments.nodes[0];
+                if (th.isResolved || th.isOutdated || !c) continue;
+                if (!/^chatgpt-codex-connector(\[bot\])?$/.test(c.author?.login || '')) continue;
+                if (!/codex-code-review-finding:v1/.test(c.body)) continue;
+                const sev = (c.body.match(/!\[(P[0-3]) Badge\]/) || [])[1];
+                if (sev === 'P0' || sev === 'P1') open.push(`${sev} ${th.path}`);
+              }
+              cursor = t.pageInfo.hasNextPage ? t.pageInfo.endCursor : null;
+            } while (cursor);
+
+            if (open.length) return setStatus('failure', `해결 안 된 지적 ${open.length}건: ${open.slice(0, 3).join(', ')}`);
+            if (local?.verdict === 'BLOCK') return setStatus('failure', `PC GPT 대신 검수 BLOCK: ${String(local.summary || '').slice(0, 80)}`);
+            if (done) return setStatus('success', 'Codex 검수 완료 · 남은 P0·P1 없음');
+            if (local?.verdict === 'PASS') return setStatus('success', 'Codex 무응답 → PC GPT 대신 검수 통과');
+            if (local?.verdict === 'NEEDS_HUMAN') return setStatus('pending', 'PC GPT 대신 검수: 대표 확인 필요');
+            return setStatus('pending', `최신 커밋 ${sha.slice(0, 7)} Codex 검수 대기 — 15분 뒤 다시 요청, 30분 뒤 PC GPT 대신 검수`);
